@@ -89,10 +89,11 @@ define(['N/currentRecord', 'N/ui/dialog', 'N/log'], (currentRecord, dialog, log)
             return;
         }
 
-        // Creating invoices is not undone by closing the page, so ask first
+        // Creating invoices cannot be undone by closing the page, so ask first
         dialog.confirm({
             title: 'Generate Invoice',
-            message: 'Create ' + ids.length + ' sales invoice(s) from the selected Billing Schedules?'
+            message: 'Create ' + ids.length + ' sales invoice(s) from the selected Billing Schedules? ' +
+                     'They are created in the background, so the list may take a few minutes to update.'
         }).then(confirmed => {
 
             if (confirmed) submitSelection(rec, ids);

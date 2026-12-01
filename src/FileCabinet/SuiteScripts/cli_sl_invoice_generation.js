@@ -12,12 +12,13 @@
  *    (Subsidiary, Start Date and End Date are mandatory).
  * 2. Filter button: lists the Billing Schedules that have NO invoice yet.
  * 3. Sublist with a Select checkbox on every row.
- * 4. Generate Invoice button: creates one Sales Invoice per selected schedule
- *    (all the invoice logic is in cli_lib_invoice.js) and links it back to the
- *    schedule, so the schedule disappears from the list.
+ * 4. Generate Invoice button: starts the Map/Reduce script cli_mr_invoice_generation.js
+ *    with the ticked schedules. The Map/Reduce creates one Sales Invoice per schedule
+ *    in the background (no limit per click) and links it back to the schedule,
+ *    so the schedule disappears from the list.
  *
- * Needs in the same folder: cli_lib_invoice.js, cli_lib_billing.js and
- * cli_cs_invoice_generation.js (the browser script behind the Generate Invoice button).
+ * Needs in the same folder: cli_mr_invoice_generation.js, cli_lib_invoice.js,
+ * cli_lib_billing.js and cli_cs_invoice_generation.js (the browser script behind the button).
  */
 define([
     'N/ui/serverWidget',
@@ -26,8 +27,9 @@ define([
     'N/url',
     'N/format',
     'N/log',
+    'N/task',
     './cli_lib_invoice'
-], (serverWidget, message, search, url, format, log, invoiceLib) => {
+], (serverWidget, message, search, url, format, log, task, invoiceLib) => {
 
     // ==========================================
     // SETTINGS (change here only)
@@ -46,9 +48,11 @@ define([
     // Most rows shown on one page (runPaged allows up to 1000)
     const MAX_ROWS = 1000;
 
-    // Most invoices created by one click. A Suitelet has 1000 usage units and one
-    // invoice costs about 45, so this stays well inside the limit.
-    const MAX_PER_RUN = 15;
+    // The Map/Reduce that creates the invoices in the background.
+    // It is created in NetSuite with these exact IDs (see the setup steps).
+    const MR_SCRIPT_ID = 'customscript_cli_mr_invoice_generation';
+    const MR_DEPLOYMENT_ID = 'customdeploy_cli_mr_invoice_generation';
+    const MR_PARAM_IDS = 'custscript_cli_inv_schedule_ids';   // Long Text parameter
 
     const FIELD = {
         SUBSIDIARY: 'custpage_subsidiary',
@@ -160,8 +164,6 @@ define([
             ]
         });
 
-        
-        //10
         const paged = scheduleSearch.runPaged({ pageSize: MAX_ROWS });
         const total = paged.count;
         const rows = [];
@@ -199,88 +201,33 @@ define([
     };
 
     // ==========================================
-    // GENERATE INVOICES
-    // One invoice per selected schedule. A failure on one schedule never stops the others.
+    // START THE MAP/REDUCE
+    // Hands the ticked schedule IDs to cli_mr_invoice_generation.js and returns the task ID.
+    // A deployment can only run one job at a time. If one is still running, NetSuite
+    // refuses a second one, which also stops two jobs from invoicing the same schedule.
     // ==========================================
-    const generateInvoices = ids => {
-
-        const results = [];
+    const submitInvoiceTask = ids => {
 
         log.audit({ title: 'Generate Invoice clicked', details: { selected: ids.length, ids } });
 
-        ids.forEach((id, position) => {
-
-            if (position >= MAX_PER_RUN) {
-                results.push({
-                    scheduleId: id, name: 'Schedule ' + id, ok: false, skipped: true,
-                    message: 'Not processed: limit of ' + MAX_PER_RUN + ' invoices per click. Click Generate Invoice again.'
-                });
-                return;
-            }
-
-            if (!invoiceLib.hasEnoughUsage()) {
-                results.push({
-                    scheduleId: id, name: 'Schedule ' + id, ok: false, skipped: true,
-                    message: 'Not processed: script usage limit reached. Click Generate Invoice again.'
-                });
-                return;
-            }
-
-            results.push(invoiceLib.createInvoiceFromSchedule(id));
+        const mrTask = task.create({
+            taskType: task.TaskType.MAP_REDUCE,
+            scriptId: MR_SCRIPT_ID,
+            deploymentId: MR_DEPLOYMENT_ID,
+            params: { [MR_PARAM_IDS]: ids.join(',') }
         });
 
-        log.audit({
-            title: 'Generate Invoice finished',
-            details: {
-                created: results.filter(r => r.ok).length,
-                failed: results.filter(r => !r.ok && !r.skipped).length,
-                skipped: results.filter(r => r.skipped).length
-            }
-        });
+        const taskId = mrTask.submit();
 
-        return results;
-    };
+        log.audit({ title: 'Map/Reduce submitted', details: { taskId, schedules: ids.length } });
 
-    // ==========================================
-    // RESULTS TABLE (HTML) shown after Generate Invoice
-    // ==========================================
-    const renderResults = results => {
-
-        const cell = 'padding:4px 10px;border-bottom:1px solid #ddd;';
-
-        const rows = results.map(r => {
-
-            let status;
-            if (r.ok && r.warning) status = '<span style="color:#b36b00">Created, check link</span>';
-            else if (r.ok) status = '<span style="color:#2e7d32">Created</span>';
-            else if (r.skipped) status = '<span style="color:#b36b00">Skipped</span>';
-            else status = '<span style="color:#c62828">Failed</span>';
-
-            const invoiceCell = r.invoiceId
-                ? '<a href="' + url.resolveRecord({ recordType: 'invoice', recordId: r.invoiceId }) +
-                  '" target="_blank">' + escapeHtml(r.tranId || ('Invoice ' + r.invoiceId)) + '</a>'
-                : '';
-
-            return '<tr>' +
-                '<td style="' + cell + '">' + escapeHtml(r.name) + '</td>' +
-                '<td style="' + cell + '">' + status + '</td>' +
-                '<td style="' + cell + '">' + invoiceCell + '</td>' +
-                '<td style="' + cell + '">' + escapeHtml(r.message || '') + '</td>' +
-                '</tr>';
-        }).join('');
-
-        return '<table style="border-collapse:collapse;font-size:13px;margin:4px 0">' +
-            '<tr style="background:#eee;text-align:left">' +
-            '<th style="padding:4px 10px">Billing Schedule</th>' +
-            '<th style="padding:4px 10px">Result</th>' +
-            '<th style="padding:4px 10px">Invoice</th>' +
-            '<th style="padding:4px 10px">Note</th></tr>' + rows + '</table>';
+        return taskId;
     };
 
     // ==========================================
     // BUILD THE FORM
     // ==========================================
-    const buildForm = (filters, result, errorText, runResults) => {
+    const buildForm = (filters, result, errorText, submitted) => {
 
         const form = serverWidget.createForm({ title: 'Invoice Generation' });
 
@@ -366,19 +313,12 @@ define([
                 title: 'Check the filters',
                 message: errorText
             });
-        } else if (runResults) {
-            const created = runResults.filter(r => r.ok).length;
-            const notCreated = runResults.length - created;
-            const needsCheck = runResults.some(r => r.warning);
-
-            // Warning when something failed OR an invoice was made but could not be linked
+        } else if (submitted) {
             form.addPageInitMessage({
-                type: (notCreated || needsCheck) ? message.Type.WARNING : message.Type.CONFIRMATION,
-                title: 'Invoice Generation finished',
-                message: created + ' invoice(s) created' +
-                         (notCreated ? ', ' + notCreated + ' not created' : '') +
-                         (needsCheck ? ', at least one could not be linked to its schedule' : '') +
-                         ((notCreated || needsCheck) ? '. See the table below.' : '.')
+                type: message.Type.CONFIRMATION,
+                title: 'Invoice generation started',
+                message: submitted.count + ' Billing Schedule(s) were sent to be invoiced in the background. ' +
+                         'Click Filter in a few minutes: invoiced schedules disappear from the list.'
             });
         } else if (result && result.total === 0) {
             form.addPageInitMessage({
@@ -395,16 +335,21 @@ define([
             });
         }
 
-        // ----- Result of the last Generate Invoice click -----
-        if (runResults && runResults.length) {
+        // ----- What was just started -----
+        if (submitted) {
             form.addFieldGroup({ id: 'custpage_grp_results', label: 'Last Generate Invoice run' });
             const resultsField = form.addField({
                 id: 'custpage_results',
                 type: serverWidget.FieldType.INLINEHTML,
-                label: 'Results',
+                label: 'Status',
                 container: 'custpage_grp_results'
             });
-            resultsField.defaultValue = renderResults(runResults);
+            resultsField.defaultValue =
+                '<div style="font-size:13px;margin:4px 0">' +
+                escapeHtml(submitted.count) + ' schedule(s) queued. Task ID: ' + escapeHtml(submitted.taskId) +
+                '. Follow the progress in <a href="/app/common/scripting/mapreducescriptstatus.nl" ' +
+                'target="_blank">Map/Reduce Script Status</a>. ' +
+                'Failures and skipped schedules are in the script\'s Execution Log.</div>';
         }
 
         // ----- Step 3: sublist of Billing Schedules -----
@@ -519,10 +464,9 @@ define([
         const filters = readFilters(params);
         const filterError = validateFilters(filters);
         let errorText = filterError;
-        let runResults = null;
+        let submitted = null;
         let result = null;
 
-        // Invoices first, so the search below no longer returns them
         if (!errorText && action === 'generate') {
 
             const ids = parseSelectedIds(params[FIELD.SELECTED]);
@@ -530,7 +474,17 @@ define([
             if (!ids.length) {
                 errorText = 'Select at least one Billing Schedule.';
             } else {
-                runResults = generateInvoices(ids);
+                try {
+                    const taskId = submitInvoiceTask(ids);
+                    submitted = { count: ids.length, taskId };
+                } catch (e) {
+                    log.error({ title: 'Map/Reduce could not be started', details: { name: e.name, message: e.message } });
+
+                    // NetSuite refuses a second job while the deployment is still busy
+                    errorText = e.name === 'MAP_REDUCE_ALREADY_RUNNING'
+                        ? 'An invoice generation is still running. Wait until it finishes, then try again.'
+                        : 'Invoice generation could not be started: ' + (e.message || e.name);
+                }
             }
         }
 
@@ -547,7 +501,7 @@ define([
             log.error({ title: 'Invalid filters', details: { errorText, filters } });
         }
 
-        context.response.writePage(buildForm(filters, result, errorText, runResults));
+        context.response.writePage(buildForm(filters, result, errorText, submitted));
     }
 
     return { onRequest };
